@@ -124,6 +124,10 @@ Source: "{#Src}\bin\libggml-htp-v79.so";     DestDir: "{app}\bin"; Components: p
 Source: "{#Src}\bin\libggml-htp-v81.so";     DestDir: "{app}\bin"; Components: program; Flags: ignoreversion
 Source: "{#Src}\bin\libggml-htp.cat";        DestDir: "{app}\bin"; Components: program; Flags: ignoreversion
 Source: "{#Src}\bin\LICENSE-llama.cpp-ggml.txt"; DestDir: "{app}\bin"; Components: program; Flags: ignoreversion
+; 11-28: the A1111 API (off unless switched on in the window) and the licences of what is compiled into it
+Source: "{#Src}\bin\zimage-api.exe";         DestDir: "{app}\bin"; Components: program; Flags: ignoreversion
+Source: "{#Src}\bin\LICENSE-cpp-httplib.txt"; DestDir: "{app}\bin"; Components: program; Flags: ignoreversion
+Source: "{#Src}\bin\LICENSE-nlohmann-json.txt"; DestDir: "{app}\bin"; Components: program; Flags: ignoreversion
 Source: "{#Src}\cues.tsv";                   DestDir: "{app}"; Components: program; Flags: ignoreversion
 ; the settings: kept when a newer version is installed over this one (the user may have moved the models)
 Source: "zimage.installed.json";             DestDir: "{app}"; DestName: "zimage.json"; Components: program; Flags: onlyifdoesntexist

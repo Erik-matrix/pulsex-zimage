@@ -286,6 +286,20 @@ slower), `-EncoderOn cpu` (see Memory), `-NoServer` (no warm encoder, slower fal
 `-Pause` (wait for Enter before closing — for shortcuts), `-Cascade` (1024 via a 512 pass,
 experimental, with `-Tail N`).
 
+## Other programs: the A1111 API (`zimage-api.exe`)
+
+Programs that can talk to AUTOMATIC1111's web API (Open WebUI, SillyTavern, scripts) make their pictures with Z-Image
+on the NPU through `zimage-api.exe` (2026-11-28; the same source as PulseX Image's `flux-api`, `flux_api.cpp`, built
+with `PULSEX_ZIMAGE`). In the window: More settings, "Let other programs make pictures here (A1111 API)" - off by
+default, started and stopped with the window. By hand: `zimage-api [--port 7861] [--listen] [--cors <origin>] [--config zimage.json]`.
+
+It answers on `127.0.0.1:7861` only (7861, so PulseX Image's API can be on 7860 at the same time). Each picture is one
+`zimage-make.exe` run: txt2img gives the pixels `zimage-make` gives by hand for the same prompt and seed. `txt2img`,
+`progress`, `interrupt`, `options`, `sd-models` (one model) and the side endpoints clients ask for; any size 256..2048
+in steps of 16 (the nearest is taken and named in `info`), the steps from `defaults.steps` (a client's 20 becomes it),
+no negative prompt (no CFG). `img2img` is refused with the reason - Z-Image does not edit pictures. `zimage-make` and
+`flux-make` share one NPU turn (`Local\PulseX_picture_npu`): a second picture waits for the first.
+
 ## A LoRA: UltraReal (optional)
 
 [Lenovo UltraReal](https://huggingface.co/Danrisi/Lenovo_UltraReal_Z_Image) (Apache-2.0) gives Z-Image-Turbo the

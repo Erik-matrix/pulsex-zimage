@@ -22,6 +22,7 @@
 // stdout: the picture's path and the timings. With --progress also "PROGRESS <stage>" lines.
 
 #include "pulsex_make_util.hpp"
+#include <psapi.h>
 #include "flux_text.hpp"
 #include "flux_enrich.hpp"
 
@@ -102,6 +103,31 @@ static int encode(const std::string & exe, const std::string & model, const std:
     CloseHandle(ord);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     return n_tok;
+}
+
+// 11-21 ("den tömmer inte cache efteråt"): FLUX reads its weights unbuffered, Z-Image's engines through Windows'
+// file cache - so after a picture its models stayed as "Cached" in Task Manager. Opening a file with
+// FILE_FLAG_NO_BUFFERING makes the cache manager purge that file's cached pages (zimage.exe --drop-cache does the same;
+// no administrator needed). SystemCache = the standby list + the system working set, measured before and after.
+static long long system_cache_mb() {
+    PERFORMANCE_INFORMATION pi = { sizeof(pi) };
+    if (!K32GetPerformanceInfo(&pi, sizeof(pi))) return -1;
+    return (long long) pi.SystemCache * (long long) pi.PageSize / (1024 * 1024);
+}
+
+static void drop_model_cache(const std::vector<std::string> & files) {
+    const long long before = system_cache_mb();
+    int n = 0;
+    for (const std::string & f : files) {
+        if (f.empty()) continue;
+        const HANDLE h = CreateFileW(wide(f).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        CloseHandle(h);
+        n++;
+    }
+    const long long after = system_cache_mb();
+    printf("cache: let go of %d model files, %lld MB\n", n, (before >= 0 && after >= 0) ? before - after : -1LL);
 }
 
 template <typename T> static void write_bin(const std::string & p, const std::vector<T> & v) {
@@ -208,6 +234,7 @@ static int run(int argc, char ** argv) {
         else sent = fluxenrich::enrich(tab, prompt, enrich_mode == "full", nullptr, false);
     } else if (enrich_mode != "off") throw std::runtime_error("--enrich takes nouns, full or off");
     if (enrich_only) { printf("%s\n", sent.c_str()); return 0; }
+    NpuTurn npu_turn;      // 11-28: one picture on the NPU at a time (pulsex_make_util.hpp) - shared with flux-make and the APIs
 
     if (up && ((std::min)(w, h) < 512 || up <= (std::min)(w, h) || up > 4 * (std::min)(w, h) || !exists(sr) || !exists(rt)) && enlarge_src.empty()) {
         fprintf(stderr, "(--up %d: the short side must be at least 512 and grow at most four times, and the QuickSRNet context %s must exist - keeping %dx%d)\n", up, sr.c_str(), w, h);
@@ -334,14 +361,86 @@ static int run(int argc, char ** argv) {
         for (size_t i = 0; i < (size_t) 16 * lh * lw; i++) if (!std::isfinite(lat[i])) throw std::runtime_error("the latent contains NaN");
     }
 
-    // 3. pixels: taef1 takes the raw diffusion latent [16, lh, lw]
+    // 3. pixels. 10-10: the full VAE (FLUX.1's AutoencoderKL) on the NPU when a compiled context exists for this
+    // size (paths.vae_qnn, tools\export_ae_onnx_1010.py: 0.40 s at 512, cos 0.99986 vs torch) - taef1, the tiny decoder,
+    // paints texture as axis-aligned strokes, a grid in asphalt and grass that the upscaler then sharpens. Both take the
+    // raw diffusion latent [16, lh, lw] (the full VAE's scaling is inside its graph). No context, or it fails: taef1.
     t = now_s();
     progress("picture");
-    SetEnvironmentVariableW(L"PULSE_TAEF1_WEIGHTS", wide(taef1_w).c_str());
-    if (spawn({ taef1, wd + "\\lat_out.f32", wd + "\\taef1_out.rgb", "--hw", std::to_string(lh) + "x" + std::to_string(lw) }, bin, wd + "\\taef1.log", so) != 0 ||
-        !exists(wd + "\\taef1_out.rgb"))
-        throw std::runtime_error("the picture decoder failed: " + so + tail_of(wd + "\\taef1.log"));
-    std::vector<uint8_t> rgb = fluxqnn::read_file(wd + "\\taef1_out.rgb");
+    std::vector<uint8_t> rgb;
+    const char * vae_name = "taef1, CPU";
+    const std::string vdir = path("vae_qnn");
+    std::string vctx = vdir.empty() ? "" : vdir + "\\zimage-vae-decoder-" + std::to_string(w) + "x" + std::to_string(h) + "_ctx_qnn.bin";
+    const std::string vtile = vdir.empty() ? "" : vdir + "\\zimage-vae-decoder-512x512_ctx_qnn.bin";
+    // 1024 x 1024 does not compile for the HTP ("Failed to finalize QNN graph", also with the attention in chunks): a size
+    // without its own context goes through the 512 x 512 one as overlapping tiles (64 x 64 latent, >= 128 px overlap,
+    // triangle weights so the seams cross-fade - as enlarge() does). The mid-block attention is then per tile.
+    const bool tiled = !vctx.empty() && !exists(vctx) && exists(vtile) && w >= 512 && h >= 512;
+    if (tiled) vctx = vtile;
+    if (!vctx.empty() && exists(vctx) && exists(rt)) {
+        try {
+            SetDllDirectoryW(wide(rt).c_str());
+            const std::vector<uint8_t> lraw = fluxqnn::read_file(wd + "\\lat_out.f32");
+            const float * lat = (const float *) lraw.data();
+            pcore_npu::QnnHtpSession S;
+            if (!S.open()) throw std::runtime_error("QNN session: " + S.error());
+            fluxqnn::Graph G;
+            G.load(S, vctx);
+            const int tl = tiled ? 64 : lh, tw = tiled ? 64 : lw;                     // the graph's latent size
+            if (G.in.count != (size_t) 16 * tl * tw || G.out.count != (size_t) 3 * 64 * tl * tw)
+                throw std::runtime_error("the decoder binary is for another size: " + G.in.str() + " -> " + G.out.str());
+            std::vector<float> img;
+            if (!tiled) img = G.run(lat);                                               // [3, h, w], about -1..1
+            else {
+                auto places = [](int L) {                                               // tile starts in latent units
+                    std::vector<int> v;
+                    if (L <= 64) { v.push_back(0); return v; }
+                    const int n = (int) ceil((L - 64) / 48.0) + 1;
+                    for (int i = 0; i < n; i++) v.push_back((int) llround((double) i * (L - 64) / (n - 1)));
+                    return v;
+                };
+                std::vector<float> acc((size_t) 3 * w * h, 0.0f), wsum((size_t) w * h, 0.0f), tile((size_t) 16 * 64 * 64);
+                for (int ty : places(lh))
+                    for (int tx : places(lw)) {
+                        for (int c = 0; c < 16; c++)
+                            for (int y = 0; y < 64; y++)
+                                memcpy(&tile[((size_t) c * 64 + y) * 64], &lat[((size_t) c * lh + ty + y) * lw + tx], 64 * sizeof(float));
+                        const std::vector<float> o = G.run(tile.data());                // [3, 512, 512]
+                        for (int y = 0; y < 512; y++) {
+                            const float wy = (float) (std::min)(y + 1, 512 - y) / 256.0f;
+                            for (int x = 0; x < 512; x++) {
+                                const float wt = wy * (float) (std::min)(x + 1, 512 - x) / 256.0f;
+                                const size_t p = (size_t) (8 * ty + y) * w + 8 * tx + x;
+                                for (int c = 0; c < 3; c++) acc[(size_t) c * w * h + p] += wt * o[((size_t) c * 512 + y) * 512 + x];
+                                wsum[p] += wt;
+                            }
+                        }
+                    }
+                img.resize(acc.size());
+                for (size_t p = 0; p < wsum.size(); p++)
+                    for (int c = 0; c < 3; c++) img[(size_t) c * w * h + p] = acc[(size_t) c * w * h + p] / wsum[p];
+            }
+            const size_t plane = (size_t) w * h;
+            rgb.resize(plane * 3);
+            for (size_t p = 0; p < plane; p++)
+                for (int c = 0; c < 3; c++) {
+                    float v = img[(size_t) c * plane + p] / 2.0f + 0.5f;
+                    v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+                    rgb[p * 3 + c] = (uint8_t) nearbyintf(v * 255.0f);
+                }
+            vae_name = tiled ? "full VAE, NPU, 512 tiles" : "full VAE, NPU";
+        } catch (const std::exception & e) {
+            fprintf(stderr, "(the full decoder on the NPU failed - the small one decodes instead: %s)\n", e.what());
+            rgb.clear();
+        }
+    }
+    if (rgb.empty()) {
+        SetEnvironmentVariableW(L"PULSE_TAEF1_WEIGHTS", wide(taef1_w).c_str());
+        if (spawn({ taef1, wd + "\\lat_out.f32", wd + "\\taef1_out.rgb", "--hw", std::to_string(lh) + "x" + std::to_string(lw) }, bin, wd + "\\taef1.log", so) != 0 ||
+            !exists(wd + "\\taef1_out.rgb"))
+            throw std::runtime_error("the picture decoder failed: " + so + tail_of(wd + "\\taef1.log"));
+        rgb = fluxqnn::read_file(wd + "\\taef1_out.rgb");
+    }
     if (rgb.size() != (size_t) w * h * 3) throw std::runtime_error("the picture decoder wrote another size than " + std::to_string(w) + "x" + std::to_string(h));
     const double t_vae = now_s() - t;
     double t_up = 0;
@@ -376,8 +475,10 @@ static int run(int argc, char ** argv) {
         fluximg::save(out, im, quality, has_text);
     }
     printf("%s  %dx%d, %d steps, seed %u, %d prompt tokens\n", out.c_str(), w, h, steps, seed, scap);
-    if (t_up > 0) printf("text %.1f s + picture model %.1f s + decoder %.1f s + upscale %.1f s = %.1f s\n", t_enc, t_dit, t_vae, t_up, now_s() - T0);
-    else printf("text %.1f s + picture model %.1f s + decoder %.1f s = %.1f s\n", t_enc, t_dit, t_vae, now_s() - T0);
+    if (t_up > 0) printf("text %.1f s + picture model %.1f s + decoder (%s) %.1f s + upscale %.1f s = %.1f s\n", t_enc, t_dit, vae_name, t_vae, t_up, now_s() - T0);
+    else printf("text %.1f s + picture model %.1f s + decoder (%s) %.1f s = %.1f s\n", t_enc, t_dit, vae_name, t_vae, now_s() - T0);
+    if (json_raw(defs, "drop_cache") != "false")         // 11-21: let the models go from the file cache (above)
+        drop_model_cache({ dit, enc, dit.substr(0, dit.rfind('.')) + ".hexpack", vctx, taef1_w, sr });
     if (keep) printf("work folder kept: %s\n", wd.c_str());
     else {
         WIN32_FIND_DATAW fd;                                  // this run's own folder: whatever is in it

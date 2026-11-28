@@ -1,0 +1,36 @@
+{
+  "_about": "zimage configuration. Read by zimage.ps1 and zimage.py. Relative paths are resolved against this file's folder; {models} expands to paths.models. Command-line options override the defaults below.",
+  "paths": {
+    "models": "C:/PulseCore/models/zImage",
+    "dit": "D:/models/zimage_lora_test/z-image-turbo-fp32-ctrl-q4_0.gguf",
+    "encoder": "{models}/qwen3-4b-zimage-q4_0.gguf",
+    "tokenizer": "{models}/tokenizer",
+    "vae_full": "{models}/vae/ae.safetensors",
+    "taef1": "C:/PulseCore/src/vae_engine/taef1_decode.exe",
+    "bin": "C:/PulseCore/PulseX/ggml-hexagon/build-wos/bin",
+    "esrgan_x4": "C:/PulseCore/models/sdxl-qnn/esrgan_x4.bin.wrap.onnx",
+    "qnn_runtime": "C:/PulseCore/tools/qnn/2.46-runtime"
+  },
+  "defaults": {
+    "out": "zimage.jpg",
+    "size": 512,
+    "steps": 4,
+    "shift": 1.0,
+    "seed": 1234,
+    "quality": 95,
+    "vae": "taef1",
+    "encoder": "npu",
+    "upscale": true,
+    "upscale_to": 1024,
+    "upscale_detail": 0.5,
+    "enrich": false,
+    "unload_after_s": 60,
+    "purge_on_start": "full",
+    "purge_on_exit": "standby",
+    "pack_cache": true,
+    "npu_weight_budget_mb": 0
+  },
+  "server": {
+    "port": 8099
+  }
+}

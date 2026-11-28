@@ -1110,6 +1110,21 @@ int main(int argc, char ** argv) {
             if (!getenv("GGML_HEXAGON_FA_BC")) _putenv_s("GGML_HEXAGON_FA_BC", "1408");
         }
     }
+    // 2026-10-10: the flash softmax's exp2 in 14 HVX ops instead of ggml's degree-2 16 / degree-3 18
+    // (wan22\patch_ggml_fa_trunc_exp2.py + _trunc_qf.py: k = trunc(x), f in (-1, 0] kept in qf16, clamp instead of mux).
+    // It rides on the SCALE bit, here with K0 = 0 (floor -15 as before; the DSP takes it over the FAST bit). Measured at
+    // 1024 on the 10-09 CPU reference (tools\zimage_trunc_1010.py): DiT 36.3 -> 35.9 s, latents vs CPU 6.48e-2 -> 6.34e-2,
+    // picture 34.72 -> 35.09 dB, bit-identical over repeats; pipe 0x30b01. ZI_FA_TRUNC=0 = the degree-2 path above.
+    {
+        const char * off = getenv("ZI_FA_TRUNC");
+        if (!(off && atoi(off) == 0)) {
+            if (!getenv("GGML_HEXAGON_FA_SCALE_EXP2")) _putenv_s("GGML_HEXAGON_FA_SCALE_EXP2", "0");
+            // 2026-10-12: 4 = the exp2 in FIXED POINT (wan22\htp_patches\patch_fa_exp2_fixp_1012.py), K0 = 0 as
+            // above. 1024: DiT 34.8 -> 33.4 s, latents vs CPU 6.3445e-2 -> 6.3558e-2, picture 35.09 -> 35.03 dB; spread
+            // over 4 repeats the same as TRUNC=2 (one of four off in both). tools\zimage_fxp_1012.py. 2 = the 14-op trq.
+            if (!getenv("GGML_HEXAGON_FA_TRUNC_EXP2")) _putenv_s("GGML_HEXAGON_FA_TRUNC_EXP2", "4");
+        }
+    }
 
     std::string gguf_path = argc > 1 ? argv[1] : "D:\\prov\\2026-09-22_zimage-gguf\\z-image-turbo.gguf";
     std::string dir = argc > 2 ? argv[2] : "D:\\prov\\2026-09-22_zimage-gguf\\full_test";
